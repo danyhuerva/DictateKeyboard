@@ -1,0 +1,78 @@
+name: Generar Dictate
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Comprobar la clave
+        env:
+          CLAVE: ${{ secrets.CLAVE_FIRMA }}
+        run: |
+          if [ "${#CLAVE}" -lt 16 ]; then
+            echo "::error::Falta el secreto CLAVE_FIRMA o tiene menos de 16 caracteres"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          repository: DevEmperor/DictateKeyboard
+          ref: eb282491a4455dd58483f83b569109dff05c08ea # 6.5.1
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Herramientas de Android
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;4.1.2"
+
+      - name: Preparar el reconocimiento de voz
+        run: bash tools/fetch-sherpa-onnx.sh
+
+      - name: Preparar la traducción
+        run: bash tools/bergamot/build-android.sh
+
+      - name: Compilar
+        run: ./gradlew :app:assembleBeta --no-daemon
+
+      - name: Firmar
+        env:
+          CLAVE: ${{ secrets.CLAVE_FIRMA }}
+        run: |
+          python3 -m venv /tmp/firma
+          /tmp/firma/bin/pip install --quiet cryptography==51.0.1
+          /tmp/firma/bin/python - <<'PY'
+          import datetime as dt, hashlib, os
+          from cryptography import x509
+          from cryptography.hazmat.primitives import hashes, serialization
+          from cryptography.hazmat.primitives.asymmetric import ec
+          from cryptography.hazmat.primitives.serialization import pkcs12
+
+          seed = hashlib.scrypt(os.environ["CLAVE"].encode(), salt=b"dictate-copia",
+                                n=2**15, r=8, p=1, maxmem=2**26, dklen=48)
+          order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+          key = ec.derive_private_key(int.from_bytes(seed, "big") % (order - 1) + 1, ec.SECP256R1())
+          name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Dictate copia")])
+          cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                  .public_key(key.public_key()).serial_number(1)
+                  .not_valid_before(dt.datetime(2026, 1, 1))
+                  .not_valid_after(dt.datetime(2076, 1, 1))
+                  .sign(key, hashes.SHA256(), ecdsa_deterministic=True))
+          with open("/tmp/firma.p12", "wb") as f:
+              f.write(pkcs12.serialize_key_and_certificates(
+                  b"firma", key, cert, None, serialization.BestAvailableEncryption(b"android")))
+          PY
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          "$BT/zipalign" -f -P 16 4 app/build/outputs/apk/beta/*.apk /tmp/alineado.apk
+          "$BT/apksigner" sign --ks /tmp/firma.p12 --ks-pass pass:android \
+            --ks-key-alias firma --out Dictate-segunda.apk /tmp/alineado.apk
+          "$BT/apksigner" verify --print-certs Dictate-segunda.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: Dictate-segunda.apk
+          archive: false
